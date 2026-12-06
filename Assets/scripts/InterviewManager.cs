@@ -1,5 +1,8 @@
 ﻿using System.Collections;
 using System.Collections.Generic;
+using System;
+using System.IO;
+using System.Text;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -19,6 +22,9 @@ public class Question
 {
     public string question;
     public List<Option> options;
+    public int domain_id;
+    public string domain;
+    public int difficulty_level;
 }
 
 [System.Serializable]
@@ -29,11 +35,101 @@ public class QuestionList
 [System.Serializable]
 public class MCQAnswerList
 {
+    public string username;
     public List<InterviewManager.MCQAnswer> answers;
+}
+
+[System.Serializable]
+public class MCQFeedback
+{
+    public string overall_performance;
+    public List<string> understood_concepts;
+    public List<string> mistakes;
+    public List<string> topics_to_revise;
+    public List<string> actionable_suggestions;
+}
+
+[System.Serializable]
+public class MCQSubmitResponse
+{
+    public string status;
+    public string error;
+    public int total_score;
+    public float percentage;
+    public int session_id;
+    public MCQFeedback feedback;
+}
+
+[System.Serializable]
+public class TranscriptionResponse
+{
+    public string transcript;
+    public string error;
+}
+
+[System.Serializable]
+public class SpeakingFeedback
+{
+    public string relevance;
+    public string technical_correctness;
+    public string completeness;
+    public string clarity_and_structure;
+    public string areas_for_improvement;
+}
+
+[System.Serializable]
+public class SpeakingEvaluationResponse
+{
+    public SpeakingFeedback feedback;
+    public string error;
+}
+
+[System.Serializable]
+public class SpeakingAnswerData
+{
+    public string question;
+    public string audio_filename;
+    public string transcript;
+    public int duration;
+    public SpeakingFeedback feedback;
+}
+
+[System.Serializable]
+public class SpeakingAnswersPayload
+{
+    public List<SpeakingAnswerData> answers;
+}
+
+[System.Serializable]
+public class SpeakingSummary
+{
+    public string overall_performance;
+    public List<string> strengths;
+    public List<string> areas_for_improvement;
+    public List<string> actionable_suggestions;
+    public string evaluation_basis;
+}
+
+[System.Serializable]
+public class SpeakingSummaryResponse
+{
+    public SpeakingSummary feedback;
+    public string error;
+}
+
+[System.Serializable]
+public class SessionSaveResponse
+{
+    public string status;
+    public int session_id;
+    public string error;
 }
 
 public class InterviewManager : MonoBehaviour
 {
+    private const int McqQuestionLimit = 5;
+    private const int SpeakingQuestionLimit = 3;
+
     private bool isSpeaking = false;
 
     [Header("Interviewers")]
@@ -55,6 +151,7 @@ public class InterviewManager : MonoBehaviour
     public Button startSpeakingButton;
     public Button startAnswerBtn;
     public Button stopAnswerBtn;
+    private TMP_Text speakingQuestionText;
 
     [Header("Session Report UI")]
     public GameObject sessionPanel;
@@ -79,34 +176,48 @@ public class InterviewManager : MonoBehaviour
 
     private List<Question> speakingQuestions = new List<Question>();
     private int currentSpeaking = 0;
-    private int answerStartTime;
+    private float answerStartRealtime;
     private List<int> speakingTimes = new List<int>();
     private int totalSpeakingDuration = 0;
+    private List<SpeakingAnswerData> speakingAnswers = new List<SpeakingAnswerData>();
+    private SpeakingSummary speakingSummary;
+
+    private AudioClip recordingClip;
+    private string microphoneDevice;
+    private bool isRecording;
+    private string pendingAudioPath;
+    private int pendingAnswerDuration;
+
+    private Button showFeedbackButton;
+    private Button showInterviewReportButton;
+    private GameObject reportPanel;
+    private TMP_Text reportText;
+    private TMP_Text operationStatusText;
+    private string mcqFeedbackReport = "Feedback is not available yet.";
+    private string interviewReport = "Interview report is not available yet.";
 
     private Coroutine speakCoroutine;
     private Coroutine speakingFlowCoroutine;
 
     string baseURL = "http://127.0.0.1:5000";
     private bool isFlowRunning = false;
+
     void Start()
     {
-        mcqPanel.SetActive(false);
+        GameData.mode = "";
+        GameData.username = "guest";
+        GameData.difficulty = "";
+        GameData.selectedDomains.Clear();
 
-        if (GameData.mode == "MCQ")
-        {
-            startMCQButton.gameObject.SetActive(true);
-            startSpeakingButton.gameObject.SetActive(false);
-        }
-        else if (GameData.mode == "INTERVIEW")
-        {
-            startMCQButton.gameObject.SetActive(false);
-            startSpeakingButton.gameObject.SetActive(true);
-        }
+        mcqPanel.SetActive(false);
+        startMCQButton.gameObject.SetActive(true);
+        startSpeakingButton.gameObject.SetActive(true);
         Debug.Log("Mode: " + GameData.mode);
         startAnswerBtn.gameObject.SetActive(false);
         stopAnswerBtn.gameObject.SetActive(false);
         resultPanel.SetActive(false);
         sessionPanel.SetActive(false);
+        InitializeReportUI();
 
         startAnswerBtn.interactable = false;
         stopAnswerBtn.interactable = false;
@@ -115,15 +226,263 @@ public class InterviewManager : MonoBehaviour
         stopAnswerBtn.onClick.AddListener(StopAnswer);
     }
 
+    void OnDestroy()
+    {
+        if (isRecording && !string.IsNullOrEmpty(microphoneDevice))
+            Microphone.End(microphoneDevice);
+    }
+
+    void InitializeReportUI()
+    {
+        Canvas canvas = resultPanel.GetComponentInParent<Canvas>();
+        if (canvas == null)
+        {
+            Debug.LogError("Interview report UI requires a Canvas parent.");
+            return;
+        }
+
+        GameObject questionObject = new GameObject(
+            "SpeakingQuestionText",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(TextMeshProUGUI)
+        );
+        questionObject.layer = canvas.gameObject.layer;
+        questionObject.transform.SetParent(canvas.transform, false);
+        RectTransform questionRect = questionObject.GetComponent<RectTransform>();
+        questionRect.anchorMin = new Vector2(0.5f, 0.5f);
+        questionRect.anchorMax = new Vector2(0.5f, 0.5f);
+        questionRect.anchoredPosition = new Vector2(0f, 461f);
+        questionRect.sizeDelta = new Vector2(1800f, 200f);
+
+        speakingQuestionText = questionObject.GetComponent<TextMeshProUGUI>();
+        speakingQuestionText.font = questionText != null
+            ? questionText.font
+            : scoreText != null
+                ? scoreText.font
+                : null;
+        speakingQuestionText.fontSize = 60f;
+        speakingQuestionText.enableAutoSizing = true;
+        speakingQuestionText.fontSizeMin = 36f;
+        speakingQuestionText.fontSizeMax = 60f;
+        speakingQuestionText.color = Color.white;
+        speakingQuestionText.alignment = TextAlignmentOptions.Center;
+        speakingQuestionText.textWrappingMode = TextWrappingModes.Normal;
+        speakingQuestionText.margin = new Vector4(24f, 12f, 24f, 12f);
+        speakingQuestionText.raycastTarget = false;
+        questionObject.SetActive(false);
+
+        GameObject panelObject = new GameObject(
+            "InterviewReportPanel",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(Image)
+        );
+        panelObject.layer = canvas.gameObject.layer;
+        panelObject.transform.SetParent(canvas.transform, false);
+        RectTransform panelRect = panelObject.GetComponent<RectTransform>();
+        panelRect.anchorMin = new Vector2(0.5f, 0.5f);
+        panelRect.anchorMax = new Vector2(0.5f, 0.5f);
+        panelRect.sizeDelta = new Vector2(1600f, 940f);
+        panelObject.GetComponent<Image>().color = new Color(0.025f, 0.055f, 0.12f, 0.98f);
+        reportPanel = panelObject;
+
+        GameObject viewportObject = new GameObject(
+            "ReportViewport",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(Image),
+            typeof(RectMask2D)
+        );
+        viewportObject.layer = canvas.gameObject.layer;
+        viewportObject.transform.SetParent(reportPanel.transform, false);
+        RectTransform viewportRect = viewportObject.GetComponent<RectTransform>();
+        viewportRect.anchorMin = Vector2.zero;
+        viewportRect.anchorMax = Vector2.one;
+        viewportRect.offsetMin = new Vector2(28f, 90f);
+        viewportRect.offsetMax = new Vector2(-28f, -28f);
+        viewportObject.GetComponent<Image>().color = new Color(1f, 1f, 1f, 0.01f);
+        viewportObject.GetComponent<Image>().raycastTarget = false;
+
+        GameObject contentObject = new GameObject(
+            "ReportText",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(TextMeshProUGUI),
+            typeof(ContentSizeFitter)
+        );
+        contentObject.layer = canvas.gameObject.layer;
+        contentObject.transform.SetParent(viewportObject.transform, false);
+        RectTransform contentRect = contentObject.GetComponent<RectTransform>();
+        contentRect.anchorMin = new Vector2(0f, 1f);
+        contentRect.anchorMax = new Vector2(1f, 1f);
+        contentRect.pivot = new Vector2(0.5f, 1f);
+        contentRect.sizeDelta = Vector2.zero;
+
+        reportText = contentObject.GetComponent<TextMeshProUGUI>();
+        reportText.font = scoreText != null ? scoreText.font : null;
+        reportText.fontSize = 34f;
+        reportText.enableAutoSizing = true;
+        reportText.fontSizeMin = 28f;
+        reportText.fontSizeMax = 38f;
+        reportText.color = Color.white;
+        reportText.alignment = TextAlignmentOptions.TopLeft;
+        reportText.textWrappingMode = TextWrappingModes.Normal;
+        reportText.margin = new Vector4(18f, 14f, 18f, 24f);
+        reportText.raycastTarget = false;
+        ContentSizeFitter fitter = contentObject.GetComponent<ContentSizeFitter>();
+        fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+        fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+        ScrollRect scrollRect = reportPanel.AddComponent<ScrollRect>();
+        scrollRect.viewport = viewportRect;
+        scrollRect.content = contentRect;
+        scrollRect.horizontal = false;
+        scrollRect.vertical = true;
+        scrollRect.movementType = ScrollRect.MovementType.Clamped;
+        scrollRect.scrollSensitivity = 36f;
+
+        Button closeButton = CreateRuntimeButton(
+            reportPanel.transform,
+            "CloseReportButton",
+            "Close",
+            new Vector2(0f, 28f),
+            new Vector2(220f, 60f)
+        );
+        closeButton.onClick.AddListener(() => reportPanel.SetActive(false));
+
+        showFeedbackButton = CreateRuntimeButton(
+            resultPanel.transform,
+            "ShowFeedbackButton",
+            "Show Feedback",
+            new Vector2(0f, -430f),
+            new Vector2(360f, 80f)
+        );
+        showFeedbackButton.onClick.AddListener(() => OpenReport(mcqFeedbackReport));
+        showFeedbackButton.gameObject.SetActive(false);
+
+        showInterviewReportButton = CreateRuntimeButton(
+            sessionPanel.transform,
+            "ShowInterviewReportButton",
+            "View Interview Report",
+            new Vector2(0f, -330f),
+            new Vector2(520f, 80f)
+        );
+        showInterviewReportButton.onClick.AddListener(() => OpenReport(interviewReport));
+        showInterviewReportButton.gameObject.SetActive(false);
+
+        GameObject statusObject = new GameObject(
+            "InterviewStatus",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(TextMeshProUGUI)
+        );
+        statusObject.layer = canvas.gameObject.layer;
+        statusObject.transform.SetParent(canvas.transform, false);
+        RectTransform statusRect = statusObject.GetComponent<RectTransform>();
+        statusRect.anchorMin = new Vector2(0.5f, 0f);
+        statusRect.anchorMax = new Vector2(0.5f, 0f);
+        statusRect.anchoredPosition = new Vector2(0f, 90f);
+        statusRect.sizeDelta = new Vector2(1400f, 90f);
+        operationStatusText = statusObject.GetComponent<TextMeshProUGUI>();
+        operationStatusText.font = scoreText != null ? scoreText.font : null;
+        operationStatusText.fontSize = 26f;
+        operationStatusText.color = Color.white;
+        operationStatusText.alignment = TextAlignmentOptions.Center;
+        operationStatusText.textWrappingMode = TextWrappingModes.Normal;
+        operationStatusText.raycastTarget = false;
+        statusObject.SetActive(false);
+
+        reportPanel.SetActive(false);
+    }
+
+    Button CreateRuntimeButton(
+        Transform parent,
+        string objectName,
+        string label,
+        Vector2 position,
+        Vector2 size
+    )
+    {
+        GameObject buttonObject = new GameObject(
+            objectName,
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(Image),
+            typeof(Button)
+        );
+        buttonObject.layer = parent.gameObject.layer;
+        buttonObject.transform.SetParent(parent, false);
+        RectTransform buttonRect = buttonObject.GetComponent<RectTransform>();
+        buttonRect.anchorMin = new Vector2(0.5f, 0.5f);
+        buttonRect.anchorMax = new Vector2(0.5f, 0.5f);
+        buttonRect.anchoredPosition = position;
+        buttonRect.sizeDelta = size;
+
+        Image image = buttonObject.GetComponent<Image>();
+        image.color = new Color(0.08f, 0.3f, 0.55f, 1f);
+        Button button = buttonObject.GetComponent<Button>();
+        button.targetGraphic = image;
+
+        GameObject labelObject = new GameObject(
+            "Label",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(TextMeshProUGUI)
+        );
+        labelObject.layer = parent.gameObject.layer;
+        labelObject.transform.SetParent(buttonObject.transform, false);
+        RectTransform labelRect = labelObject.GetComponent<RectTransform>();
+        labelRect.anchorMin = Vector2.zero;
+        labelRect.anchorMax = Vector2.one;
+        labelRect.offsetMin = new Vector2(8f, 6f);
+        labelRect.offsetMax = new Vector2(-8f, -6f);
+        TMP_Text labelText = labelObject.GetComponent<TextMeshProUGUI>();
+        labelText.font = scoreText != null ? scoreText.font : null;
+        labelText.text = label;
+        labelText.fontSize = 26f;
+        labelText.color = Color.white;
+        labelText.alignment = TextAlignmentOptions.Center;
+        labelText.raycastTarget = false;
+        return button;
+    }
+
+    void OpenReport(string text)
+    {
+        if (reportPanel == null || reportText == null)
+        {
+            Debug.LogError("Interview report panel could not be created.");
+            return;
+        }
+
+        reportText.text = string.IsNullOrWhiteSpace(text)
+            ? "No feedback is available."
+            : text;
+        reportPanel.SetActive(true);
+        reportPanel.transform.SetAsLastSibling();
+    }
+
+    void SetOperationStatus(string message, bool visible = true)
+    {
+        if (operationStatusText == null)
+            return;
+
+        operationStatusText.text = message;
+        operationStatusText.gameObject.SetActive(visible && !string.IsNullOrEmpty(message));
+    }
+
     animationStateController GetRandomInterviewer()
     {
-        int index = Random.Range(0, interviewers.Length);
+        int index = UnityEngine.Random.Range(0, interviewers.Length);
         return interviewers[index];
     }
 
     // ================= MCQ =================
     public void StartMCQ()
     {
+        if (speakingQuestionText != null)
+            speakingQuestionText.gameObject.SetActive(false);
+
         startMCQButton.gameObject.SetActive(false);
         startSpeakingButton.gameObject.SetActive(false);
         StartCoroutine(GetMCQ());
@@ -146,6 +505,10 @@ public class InterviewManager : MonoBehaviour
         string json = req.downloadHandler.text;
         string wrapped = "{\"questions\":" + json + "}";
         mcqQuestions = JsonUtility.FromJson<QuestionList>(wrapped).questions;
+        mcqQuestions = mcqQuestions.GetRange(
+            0,
+            Mathf.Min(McqQuestionLimit, mcqQuestions.Count)
+        );
 
         mcqPanel.SetActive(true);
         currentMCQ = 0;
@@ -249,14 +612,18 @@ public class InterviewManager : MonoBehaviour
             StartCoroutine(SubmitMCQAnswers());
             // Show result panel
             resultPanel.SetActive(true);
+            showFeedbackButton.gameObject.SetActive(true);
+            showFeedbackButton.interactable = true;
+            mcqFeedbackReport = "Generating your personalized MCQ feedback...";
 
-            scoreText.text = "Score: " + totalMCQScore + "/40";
+            scoreText.text = "Score: " + totalMCQScore + "/" + (mcqAnswers.Count * 4);
 
-            if (totalMCQScore == 40)
+            int maxScore = mcqAnswers.Count * 4;
+            if (totalMCQScore == maxScore)
                 messageText.text = "Excellent!";
-            else if (totalMCQScore >= 30)
+            else if (totalMCQScore >= maxScore * 0.75f)
                 messageText.text = "Good!";
-            else if (totalMCQScore >= 20)
+            else if (totalMCQScore >= maxScore * 0.5f)
                 messageText.text = "Can do better!";
             else
                 messageText.text = "Need to work harder!";
@@ -265,31 +632,24 @@ public class InterviewManager : MonoBehaviour
 
     public void RestartFromMCQ()
     {
-        totalMCQScore = 0;
-        currentMCQ = 0;
-
-        // Reset GameData if needed
-        GameData.selectedDomains.Clear();
-        GameData.difficulty = "";
-        GameData.openModePanel = true;
-
-        // Load Login Scene
-        SceneManager.LoadScene("LoginUI");
-
+        ReturnToModeSelection();
     }
+
     public void RestartFromInterview()
+    {
+        ReturnToModeSelection();
+    }
+
+    void ReturnToModeSelection()
     {
         totalMCQScore = 0;
         currentMCQ = 0;
-
-        // Reset GameData if needed
         GameData.selectedDomains.Clear();
         GameData.difficulty = "";
-        GameData.openModePanel = true;
-
-        // Load Login Scene
-        SceneManager.LoadScene("LoginUI");
-
+        GameData.mode = "";
+        GameData.username = "guest";
+        GameData.openModePanel = false;
+        SceneManager.LoadScene("interviewRoom");
     }
 
     // ================= SPEAKING =================
@@ -311,7 +671,12 @@ public class InterviewManager : MonoBehaviour
     IEnumerator GetSpeakingQuestions()
     {
         speakingTimes.Clear();
-        totalSpeakingDuration = 0; // reset total
+        speakingAnswers.Clear();
+        speakingSummary = null;
+        totalSpeakingDuration = 0;
+        savedSessionId = 0;
+        sessionSaveError = "";
+        SetOperationStatus("Loading interview questions...");
 
         // Build URL with domain and difficulty from GameData
         string url = baseURL + "/get_speaking";
@@ -336,6 +701,7 @@ public class InterviewManager : MonoBehaviour
         if (req.result != UnityWebRequest.Result.Success)
         {
             Debug.LogError("Speaking API Error: " + req.error);
+            SetOperationStatus("Could not load interview questions: " + req.error);
             yield break;
         }
 
@@ -345,11 +711,19 @@ public class InterviewManager : MonoBehaviour
 
         speakingQuestions = JsonUtility.FromJson<QuestionList>(wrapped).questions;
 
-        // limit to 10 AFTER loading
-        speakingQuestions = speakingQuestions.GetRange(0, Mathf.Min(10, speakingQuestions.Count));
+        speakingQuestions = speakingQuestions.GetRange(
+            0,
+            Mathf.Min(SpeakingQuestionLimit, speakingQuestions.Count)
+        );
+        if (speakingQuestions.Count == 0)
+        {
+            SetOperationStatus("No speaking questions are available for this selection.");
+            yield break;
+        }
 
         currentSpeaking = 0;
         speakingTimes.Clear();
+        SetOperationStatus("", false);
 
         PrepareSpeakingQuestion();
     }
@@ -367,6 +741,8 @@ public class InterviewManager : MonoBehaviour
         if (currentSpeaking >= speakingQuestions.Count)
         {
             Debug.Log("Speaking session complete.");
+            if (speakingQuestionText != null)
+                speakingQuestionText.gameObject.SetActive(false);
 
             StartCoroutine(FinishAfterAudio());
 
@@ -383,6 +759,11 @@ public class InterviewManager : MonoBehaviour
         }
 
         Question q = speakingQuestions[currentSpeaking];
+        if (speakingQuestionText != null)
+        {
+            speakingQuestionText.text = q.question;
+            speakingQuestionText.gameObject.SetActive(true);
+        }
 
         // ONLY CONTROL INTERACTABLE
         startAnswerBtn.interactable = false;
@@ -395,9 +776,52 @@ public class InterviewManager : MonoBehaviour
 
     IEnumerator EndInterview()
     {
+        string summaryError = "";
+        if (speakingAnswers.Count > 0)
+        {
+            SetOperationStatus("Preparing your overall interview feedback...");
+            SpeakingAnswersPayload summaryPayload = new SpeakingAnswersPayload
+            {
+                answers = speakingAnswers
+            };
+            byte[] summaryBytes = Encoding.UTF8.GetBytes(JsonUtility.ToJson(summaryPayload));
+            UnityWebRequest summaryRequest = new UnityWebRequest(
+                baseURL + "/evaluate_speaking_summary",
+                "POST"
+            );
+            summaryRequest.uploadHandler = new UploadHandlerRaw(summaryBytes);
+            summaryRequest.downloadHandler = new DownloadHandlerBuffer();
+            summaryRequest.SetRequestHeader("Content-Type", "application/json");
+            summaryRequest.timeout = 120;
+            yield return summaryRequest.SendWebRequest();
+
+            if (summaryRequest.result == UnityWebRequest.Result.Success)
+            {
+                SpeakingSummaryResponse response =
+                    ParseResponse<SpeakingSummaryResponse>(
+                        summaryRequest.downloadHandler.text
+                    );
+                if (response != null)
+                    speakingSummary = response.feedback;
+                if (speakingSummary == null)
+                    summaryError = "The server returned invalid overall feedback.";
+            }
+            else
+            {
+                summaryError = "Overall feedback could not be generated: " +
+                    GetRequestError(summaryRequest);
+            }
+            summaryRequest.Dispose();
+        }
+        else
+        {
+            summaryError = "No processed speaking answers are available.";
+        }
+
         yield return StartCoroutine(SaveSession());
 
         sessionPanel.SetActive(true);
+        showInterviewReportButton.gameObject.SetActive(true);
 
         usernameText.text = "User: " + GameData.username;
 
@@ -416,7 +840,76 @@ public class InterviewManager : MonoBehaviour
         }
 
         answersTimeText.text = report;
+        interviewReport = FormatSpeakingReport(summaryError);
+        SetOperationStatus("", false);
+        OpenReport(interviewReport);
     }
+
+    string FormatSpeakingReport(string summaryError)
+    {
+        StringBuilder report = new StringBuilder();
+        report.AppendLine("SPEAKING INTERVIEW REPORT");
+        report.AppendLine("Duration: " + totalSpeakingDuration + " seconds");
+        if (string.IsNullOrEmpty(sessionSaveError))
+            report.AppendLine("Session saved with ID: " + savedSessionId);
+        else
+            report.AppendLine("Session was not saved: " + sessionSaveError);
+
+        report.AppendLine();
+        report.AppendLine("Overall feedback:");
+        if (speakingSummary == null)
+        {
+            report.AppendLine(summaryError);
+        }
+        else
+        {
+            report.AppendLine(speakingSummary.overall_performance);
+            AppendReportList(report, "Strengths", speakingSummary.strengths);
+            AppendReportList(
+                report,
+                "Areas for improvement",
+                speakingSummary.areas_for_improvement
+            );
+            AppendReportList(
+                report,
+                "Actionable suggestions",
+                speakingSummary.actionable_suggestions
+            );
+            report.AppendLine();
+            report.AppendLine(speakingSummary.evaluation_basis);
+        }
+
+        for (int i = 0; i < speakingAnswers.Count; i++)
+        {
+            SpeakingAnswerData answer = speakingAnswers[i];
+            report.AppendLine();
+            report.AppendLine("Question " + (i + 1) + ": " + answer.question);
+            report.AppendLine("Transcript: " + answer.transcript);
+            report.AppendLine(
+                "Recording: " + answer.audio_filename + " (" + answer.duration + " seconds)"
+            );
+            report.AppendLine("Relevance: " + answer.feedback.relevance);
+            report.AppendLine(
+                "Technical correctness: " + answer.feedback.technical_correctness
+            );
+            report.AppendLine("Completeness: " + answer.feedback.completeness);
+            report.AppendLine("Clarity and structure: " +
+                answer.feedback.clarity_and_structure);
+            report.AppendLine("Areas for improvement: " +
+                answer.feedback.areas_for_improvement);
+        }
+
+        report.AppendLine();
+        report.AppendLine(
+            "Speaking feedback is based on transcripts; pronunciation and vocal delivery " +
+            "were not evaluated."
+        );
+        return report.ToString();
+    }
+
+    private int savedSessionId;
+    private string sessionSaveError = "";
+
     IEnumerator FinishAfterAudio()
     {
         bool anyPlaying;
@@ -530,10 +1023,11 @@ public class InterviewManager : MonoBehaviour
 
     void StartAnswer()
     {
-        answerStartTime = (int)Time.time;
-
+        if (isRecording || currentSpeaking >= speakingQuestions.Count)
+            return;
         startAnswerBtn.interactable = false;
-        stopAnswerBtn.interactable = true;
+        stopAnswerBtn.interactable = false;
+        StartCoroutine(BeginRecording());
     }
 
     void StopAnswer()
@@ -548,17 +1042,295 @@ public class InterviewManager : MonoBehaviour
             Debug.LogWarning("Blocked: Still speaking");
             return;
         }
-        int duration = (int)Time.time - answerStartTime;
 
-        speakingTimes.Add(duration);        
-        totalSpeakingDuration += duration;
+        if (!isRecording)
+            return;
 
-        currentSpeaking++;
-
-        startAnswerBtn.interactable = false;
+        int recordedSamples = Microphone.GetPosition(microphoneDevice);
+        Microphone.End(microphoneDevice);
+        isRecording = false;
         stopAnswerBtn.interactable = false;
 
+        pendingAnswerDuration = Mathf.Max(
+            1,
+            Mathf.RoundToInt(Time.realtimeSinceStartup - answerStartRealtime)
+        );
+
+        if (recordingClip == null || recordedSamples <= 0)
+        {
+            recordingClip = null;
+            startAnswerBtn.interactable = true;
+            SetOperationStatus("No audio was recorded. Please try this question again.");
+            return;
+        }
+
+        try
+        {
+            pendingAudioPath = SaveRecording(recordingClip, recordedSamples, currentSpeaking + 1);
+        }
+        catch (Exception error)
+        {
+            Debug.LogError("Could not save interview recording: " + error.Message);
+            recordingClip = null;
+            startAnswerBtn.interactable = true;
+            SetOperationStatus("Could not save the recording. Please try again.");
+            return;
+        }
+
+        recordingClip = null;
+        startAnswerBtn.interactable = false;
+        SetOperationStatus("Uploading and transcribing your answer...");
+        StartCoroutine(ProcessSpeakingAnswer(speakingQuestions[currentSpeaking]));
+    }
+
+    IEnumerator BeginRecording()
+    {
+        if (!Application.HasUserAuthorization(UserAuthorization.Microphone))
+        {
+            yield return Application.RequestUserAuthorization(UserAuthorization.Microphone);
+            if (!Application.HasUserAuthorization(UserAuthorization.Microphone))
+            {
+                startAnswerBtn.interactable = true;
+                SetOperationStatus("Microphone permission was denied.");
+                yield break;
+            }
+        }
+
+        string[] devices = Microphone.devices;
+        if (devices == null || devices.Length == 0)
+        {
+            startAnswerBtn.interactable = true;
+            SetOperationStatus("No microphone is available on this device.");
+            yield break;
+        }
+
+        microphoneDevice = devices[0];
+        try
+        {
+            recordingClip = Microphone.Start(microphoneDevice, false, 600, 16000);
+        }
+        catch (Exception error)
+        {
+            Debug.LogError("Could not start microphone: " + error.Message);
+            recordingClip = null;
+            startAnswerBtn.interactable = true;
+            SetOperationStatus("Could not start the microphone. Check its permissions and try again.");
+            yield break;
+        }
+
+        if (recordingClip == null)
+        {
+            startAnswerBtn.interactable = true;
+            SetOperationStatus("The microphone could not start recording.");
+            yield break;
+        }
+
+        float startDeadline = Time.realtimeSinceStartup + 5f;
+        while (Microphone.GetPosition(microphoneDevice) == 0 &&
+               Time.realtimeSinceStartup < startDeadline)
+        {
+            yield return null;
+        }
+
+        if (Microphone.GetPosition(microphoneDevice) == 0)
+        {
+            Microphone.End(microphoneDevice);
+            recordingClip = null;
+            startAnswerBtn.interactable = true;
+            SetOperationStatus("The microphone did not capture audio. Please check the device.");
+            yield break;
+        }
+
+        answerStartRealtime = Time.realtimeSinceStartup;
+        isRecording = true;
+        startAnswerBtn.interactable = false;
+        stopAnswerBtn.interactable = true;
+        SetOperationStatus("Recording answer " + (currentSpeaking + 1) + "...");
+    }
+
+    string SaveRecording(AudioClip clip, int recordedSamples, int questionNumber)
+    {
+        string directory = Path.Combine(Application.persistentDataPath, "recordings");
+        Directory.CreateDirectory(directory);
+
+        string fileName = "question_" + questionNumber + "_" +
+            DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff") + "_" +
+            Guid.NewGuid().ToString("N") + ".wav";
+        string path = Path.Combine(directory, fileName);
+        WriteWav(path, clip, recordedSamples);
+        return path;
+    }
+
+    void WriteWav(string path, AudioClip clip, int recordedSamples)
+    {
+        int sampleFrames = Mathf.Clamp(recordedSamples, 0, clip.samples);
+        if (sampleFrames == 0)
+            throw new InvalidOperationException("The recording contains no samples.");
+
+        int channels = clip.channels;
+        float[] samples = new float[clip.samples * channels];
+        if (!clip.GetData(samples, 0))
+            throw new InvalidOperationException("Unity could not read microphone samples.");
+
+        int sampleCount = sampleFrames * channels;
+        int dataLength = sampleCount * sizeof(short);
+        using (FileStream stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+        using (BinaryWriter writer = new BinaryWriter(stream))
+        {
+            writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+            writer.Write(36 + dataLength);
+            writer.Write(Encoding.ASCII.GetBytes("WAVE"));
+            writer.Write(Encoding.ASCII.GetBytes("fmt "));
+            writer.Write(16);
+            writer.Write((short)1);
+            writer.Write((short)channels);
+            writer.Write(clip.frequency);
+            writer.Write(clip.frequency * channels * sizeof(short));
+            writer.Write((short)(channels * sizeof(short)));
+            writer.Write((short)16);
+            writer.Write(Encoding.ASCII.GetBytes("data"));
+            writer.Write(dataLength);
+
+            for (int i = 0; i < sampleCount; i++)
+            {
+                float value = Mathf.Clamp(samples[i], -1f, 1f);
+                writer.Write((short)Mathf.RoundToInt(value * 32767f));
+            }
+        }
+    }
+
+    IEnumerator ProcessSpeakingAnswer(Question question)
+    {
+        string fileName = Path.GetFileName(pendingAudioPath);
+        byte[] audioBytes = null;
+        try
+        {
+            audioBytes = File.ReadAllBytes(pendingAudioPath);
+        }
+        catch (Exception error)
+        {
+            SetAnswerProcessingError("Could not read the saved recording: " + error.Message);
+        }
+        if (audioBytes == null)
+            yield break;
+
+        WWWForm upload = new WWWForm();
+        upload.AddBinaryData("file", audioBytes, fileName, "audio/wav");
+        UnityWebRequest transcriptionRequest = UnityWebRequest.Post(
+            baseURL + "/transcribe",
+            upload
+        );
+        transcriptionRequest.timeout = 180;
+        yield return transcriptionRequest.SendWebRequest();
+
+        if (transcriptionRequest.result != UnityWebRequest.Result.Success)
+        {
+            SetAnswerProcessingError(
+                "Transcription failed: " + GetRequestError(transcriptionRequest)
+            );
+            transcriptionRequest.Dispose();
+            yield break;
+        }
+
+        TranscriptionResponse transcription =
+            ParseResponse<TranscriptionResponse>(transcriptionRequest.downloadHandler.text);
+        transcriptionRequest.Dispose();
+        if (transcription == null || string.IsNullOrWhiteSpace(transcription.transcript))
+        {
+            SetAnswerProcessingError("The server returned an empty transcript.");
+            yield break;
+        }
+
+        SetOperationStatus("Evaluating your transcript...");
+        SpeakingEvaluationRequest evaluation = new SpeakingEvaluationRequest
+        {
+            question = question.question,
+            transcript = transcription.transcript,
+            domain = !string.IsNullOrEmpty(question.domain)
+                ? question.domain
+                : question.domain_id > 0
+                    ? question.domain_id.ToString()
+                : string.Join(",", GameData.selectedDomains),
+            difficulty = question.difficulty_level > 0
+                ? question.difficulty_level.ToString()
+                : GameData.difficulty
+        };
+        byte[] evaluationBytes = Encoding.UTF8.GetBytes(JsonUtility.ToJson(evaluation));
+        UnityWebRequest evaluationRequest = new UnityWebRequest(
+            baseURL + "/evaluate_speaking",
+            "POST"
+        );
+        evaluationRequest.uploadHandler = new UploadHandlerRaw(evaluationBytes);
+        evaluationRequest.downloadHandler = new DownloadHandlerBuffer();
+        evaluationRequest.SetRequestHeader("Content-Type", "application/json");
+        evaluationRequest.timeout = 120;
+        yield return evaluationRequest.SendWebRequest();
+
+        if (evaluationRequest.result != UnityWebRequest.Result.Success)
+        {
+            SetAnswerProcessingError(
+                "Answer evaluation failed: " + GetRequestError(evaluationRequest)
+            );
+            evaluationRequest.Dispose();
+            yield break;
+        }
+
+        SpeakingEvaluationResponse evaluationResponse =
+            ParseResponse<SpeakingEvaluationResponse>(
+                evaluationRequest.downloadHandler.text
+            );
+        evaluationRequest.Dispose();
+        if (evaluationResponse == null || evaluationResponse.feedback == null)
+        {
+            SetAnswerProcessingError("The server returned invalid speaking feedback.");
+            yield break;
+        }
+
+        speakingAnswers.Add(new SpeakingAnswerData
+        {
+            question = question.question,
+            audio_filename = fileName,
+            transcript = transcription.transcript,
+            duration = pendingAnswerDuration,
+            feedback = evaluationResponse.feedback
+        });
+        speakingTimes.Add(pendingAnswerDuration);
+        totalSpeakingDuration += pendingAnswerDuration;
+        currentSpeaking++;
+        SetOperationStatus("", false);
+
         PrepareSpeakingQuestion();
+    }
+
+    [System.Serializable]
+    public class SpeakingEvaluationRequest
+    {
+        public string question;
+        public string transcript;
+        public string domain;
+        public string difficulty;
+    }
+
+    void SetAnswerProcessingError(string message)
+    {
+        Debug.LogError(message);
+        startAnswerBtn.interactable = true;
+        stopAnswerBtn.interactable = false;
+        SetOperationStatus(
+            message + " The recording was kept locally; retry this question to continue."
+        );
+    }
+
+    string GetRequestError(UnityWebRequest request)
+    {
+        if (!string.IsNullOrEmpty(request.downloadHandler.text))
+        {
+            TranscriptionResponse error =
+                ParseResponse<TranscriptionResponse>(request.downloadHandler.text);
+            if (error != null && !string.IsNullOrEmpty(error.error))
+                return error.error;
+        }
+        return request.error;
     }
 
     IEnumerator SaveSession()
@@ -567,11 +1339,13 @@ public class InterviewManager : MonoBehaviour
         {
             username = GameData.username,
             duration = Mathf.RoundToInt(totalSpeakingDuration),
-            times = speakingTimes.ToArray()
+            times = speakingTimes.ToArray(),
+            answers = speakingAnswers,
+            overall_feedback = speakingSummary
         };
 
         string jsonData = JsonUtility.ToJson(session);
-        Debug.Log("Sending JSON: " + jsonData); // IMPORTANT
+        Debug.Log("Saving speaking interview report.");
 
         UnityWebRequest req = new UnityWebRequest(baseURL + "/save_session", "POST");
         req.uploadHandler = new UploadHandlerRaw(System.Text.Encoding.UTF8.GetBytes(jsonData));
@@ -580,22 +1354,35 @@ public class InterviewManager : MonoBehaviour
 
         yield return req.SendWebRequest();
 
-        Debug.Log("Server Response: " + req.downloadHandler.text);
-
         if (req.result == UnityWebRequest.Result.Success)
-        { 
+        {
+            SessionSaveResponse response =
+                ParseResponse<SessionSaveResponse>(req.downloadHandler.text);
+            if (response != null && response.session_id > 0)
+            {
+                savedSessionId = response.session_id;
+                sessionSaveError = "";
+            }
+            else
+            {
+                sessionSaveError = "The server did not confirm the saved session.";
+                Debug.LogError(sessionSaveError);
+            }
             Debug.Log("Total speaking time: " + totalSpeakingDuration);
         }
         else
         {
-            Debug.LogError("Session save failed: " + req.error);
+            sessionSaveError = GetRequestError(req);
+            Debug.LogError("Session save failed: " + sessionSaveError);
         }
+        req.Dispose();
     }
 
     IEnumerator SubmitMCQAnswers()
     {
         MCQAnswerList answerData = new MCQAnswerList
         {
+            username = GameData.username,
             answers = mcqAnswers
         };
 
@@ -621,11 +1408,84 @@ public class InterviewManager : MonoBehaviour
         if (req.result == UnityWebRequest.Result.Success)
         {
             Debug.Log("MCQ Flask Response: " + req.downloadHandler.text);
+            MCQSubmitResponse response =
+                ParseResponse<MCQSubmitResponse>(req.downloadHandler.text);
+            if (response == null || response.feedback == null)
+            {
+                mcqFeedbackReport = "Feedback could not be read from the server response.";
+                Debug.LogError(mcqFeedbackReport);
+            }
+            else
+            {
+                scoreText.text = "Score: " + response.total_score + "/" +
+                    (mcqAnswers.Count * 4) + " (" + response.percentage.ToString("0.##") + "%)";
+                mcqFeedbackReport = FormatMCQFeedback(response);
+            }
         }
         else
         {
             Debug.LogError("MCQ Submit Error: " + req.error);
             Debug.LogError(req.downloadHandler.text);
+            MCQSubmitResponse errorResponse =
+                ParseResponse<MCQSubmitResponse>(req.downloadHandler.text);
+            string persistenceMessage = errorResponse != null && errorResponse.session_id > 0
+                ? "Your answers and score were saved as session " +
+                    errorResponse.session_id + ". "
+                : "";
+            mcqFeedbackReport = persistenceMessage + "Feedback is unavailable. " +
+                (errorResponse != null && !string.IsNullOrEmpty(errorResponse.error)
+                    ? errorResponse.error
+                    : req.error);
+        }
+
+        if (reportPanel != null && reportPanel.activeSelf)
+            reportText.text = mcqFeedbackReport;
+        else if (resultPanel.activeInHierarchy)
+            OpenReport(mcqFeedbackReport);
+        req.Dispose();
+    }
+
+    string FormatMCQFeedback(MCQSubmitResponse response)
+    {
+        StringBuilder report = new StringBuilder();
+        report.AppendLine("MCQ RESULTS");
+        report.AppendLine("Score: " + response.total_score + "/" + (mcqAnswers.Count * 4) +
+            " (" + response.percentage.ToString("0.##") + "%)");
+        if (response.session_id > 0)
+            report.AppendLine("Session saved with ID: " + response.session_id);
+        report.AppendLine();
+        report.AppendLine(response.feedback.overall_performance);
+        AppendReportList(report, "Concepts understood well", response.feedback.understood_concepts);
+        AppendReportList(report, "Mistakes", response.feedback.mistakes);
+        AppendReportList(report, "Topics to revise", response.feedback.topics_to_revise);
+        AppendReportList(report, "Suggestions", response.feedback.actionable_suggestions);
+        return report.ToString();
+    }
+
+    void AppendReportList(StringBuilder report, string heading, List<string> items)
+    {
+        report.AppendLine();
+        report.AppendLine(heading + ":");
+        if (items == null || items.Count == 0)
+        {
+            report.AppendLine("- None");
+            return;
+        }
+
+        foreach (string item in items)
+            report.AppendLine("- " + item);
+    }
+
+    T ParseResponse<T>(string json) where T : class
+    {
+        try
+        {
+            return JsonUtility.FromJson<T>(json);
+        }
+        catch (ArgumentException error)
+        {
+            Debug.LogWarning("Could not parse backend response: " + error.Message);
+            return null;
         }
     }
 
@@ -644,6 +1504,8 @@ public class InterviewManager : MonoBehaviour
         public string username;
         public int duration;
         public int[] times;
+        public List<SpeakingAnswerData> answers;
+        public SpeakingSummary overall_feedback;
     }
 }
 

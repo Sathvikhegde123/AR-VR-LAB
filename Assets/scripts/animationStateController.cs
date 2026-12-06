@@ -4,7 +4,11 @@ using System.IO;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Networking;
+#if UNITY_EDITOR
+using UnityEditor.Animations;
+#endif
 
+[ExecuteAlways]
 public class animationStateController : MonoBehaviour
 {
     // Component references
@@ -22,14 +26,24 @@ public class animationStateController : MonoBehaviour
     // INITIALIZATION
     // --------------------------------------------------
 
+    void OnEnable()
+    {
+        animator = GetComponent<Animator>();
+#if UNITY_EDITOR
+        if (!Application.isPlaying)
+        {
+            PreviewDefaultPose();
+        }
+#endif
+    }
+
     void Awake()
     {
         animator = GetComponent<Animator>();
 
         audioSource = GetComponent<AudioSource>();
 
-        // Add AudioSource if one does not already exist
-        if (audioSource == null)
+        if (audioSource == null && Application.isPlaying)
         {
             audioSource = gameObject.AddComponent<AudioSource>();
         }
@@ -42,6 +56,12 @@ public class animationStateController : MonoBehaviour
 
     void Update()
     {
+#if UNITY_EDITOR
+        if (!Application.isPlaying)
+        {
+            return;
+        }
+#endif
         if (animator == null || audioSource == null)
         {
             return;
@@ -59,6 +79,34 @@ public class animationStateController : MonoBehaviour
             animator.SetBool("isTalking", false);
         }
     }
+
+#if UNITY_EDITOR
+    void PreviewDefaultPose()
+    {
+        if (animator == null)
+        {
+            return;
+        }
+
+        AnimatorController controller =
+            animator.runtimeAnimatorController as AnimatorController;
+        if (controller == null || controller.layers.Length == 0)
+        {
+            return;
+        }
+
+        AnimatorControllerLayer layer = controller.layers[0];
+        AnimatorState defaultState = layer.stateMachine.defaultState;
+        if (defaultState == null)
+        {
+            return;
+        }
+
+        string statePath = layer.name + "." + defaultState.name;
+        animator.Play(Animator.StringToHash(statePath), 0, 0f);
+        animator.Update(0f);
+    }
+#endif
 
 
     // --------------------------------------------------

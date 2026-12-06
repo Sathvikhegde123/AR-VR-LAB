@@ -3,3 +3,4 @@ flask-cors
 mysql-connector-python
 pyttsx3
 python-dotenv
+faster-whisper
